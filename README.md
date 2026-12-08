@@ -1,23 +1,19 @@
 # PyP6Xer MCP Server
 
-Maintained by BOUCH — private hosting, custom tools and setup: paul@bouch.dev · [bouch.dev/products/pyp6xer-mcp](https://bouch.dev/products/pyp6xer-mcp)
+Maintained by BOUCH — custom tools and setup: paul@bouch.dev · [bouch.dev/products/pyp6xer-mcp](https://bouch.dev/products/pyp6xer-mcp)
 
 <!-- mcp-name: io.github.paulieb89/pyp6xer-mcp -->
 
 [![PyPI](https://img.shields.io/pypi/v/pyp6xer-mcp)](https://pypi.org/project/pyp6xer-mcp/)
 [![SafeSkill](https://safeskill.dev/api/badge/paulieb89-pyp6xer-mcp)](https://safeskill.dev/scan/paulieb89-pyp6xer-mcp)
 [![Glama](https://img.shields.io/badge/Glama-listed-orange?style=flat-square)](https://glama.ai/mcp/servers/paulieb89/pyp6xer-mcp)
-[![smithery badge](https://smithery.ai/badge/bouch/pyp6xer-mcp)](https://smithery.ai/servers/bouch/pyp6xer-mcp)
-[![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Server-0098FF?style=flat-square&logo=visualstudiocode&logoColor=white)](https://vscode.dev/redirect/mcp/install?name=pyp6xer&config=%7B%22type%22%3A%22http%22%2C%22url%22%3A%22https%3A%2F%2Fpyp6xer-mcp.fly.dev%2Fmcp%22%7D)
-[![Install in VS Code Insiders](https://img.shields.io/badge/VS_Code_Insiders-Install_Server-24bfa5?style=flat-square&logo=visualstudiocode&logoColor=white)](https://insiders.vscode.dev/redirect/mcp/install?name=pyp6xer&config=%7B%22type%22%3A%22http%22%2C%22url%22%3A%22https%3A%2F%2Fpyp6xer-mcp.fly.dev%2Fmcp%22%7D&quality=insiders)
-[![Install in Cursor](https://img.shields.io/badge/Cursor-Install_Server-000000?style=flat-square&logoColor=white)](https://cursor.com/en/install-mcp?name=pyp6xer&config=eyJ0eXBlIjoiaHR0cCIsInVybCI6Imh0dHBzOi8vcHlwNnhlci1tY3AuZmx5LmRldi9tY3AifQ==)
-[![Install in VS Code (local)](https://img.shields.io/badge/VS_Code-Install_Local-0098FF?style=flat-square&logo=visualstudiocode&logoColor=white)](https://vscode.dev/redirect/mcp/install?name=pyp6xer&config=%7B%22command%22%3A%22uvx%22%2C%22args%22%3A%5B%22pyp6xer-mcp%22%5D%7D)
+[![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Server-0098FF?style=flat-square&logo=visualstudiocode&logoColor=white)](https://vscode.dev/redirect/mcp/install?name=pyp6xer&config=%7B%22type%22%3A%22stdio%22%2C%22command%22%3A%22uvx%22%2C%22args%22%3A%5B%22--from%22%2C%22pyp6xer-mcp%3E%3D1.3.0%22%2C%22pyp6xer-mcp%22%5D%7D)
 
 AI-agent tools for Primavera P6 XER schedules. Load, analyse, compare, edit, and export `.xer` files from Claude, ChatGPT, Cursor, or any MCP-compatible client.
 
 PyP6Xer MCP is workflow-oriented, not just a parser. Unlike basic XER readers, it gives AI agents the full project-controls loop: schedule health checks, critical path, delay comparison, progress updates, relationship edits, and write-back to XER.
 
-> Prefer a web interface? [p6.bouch.dev](https://p6.bouch.dev) — upload an XER and analyse it without configuring MCP.
+> **Local only.** PyP6Xer MCP runs on your own machine over stdio. It does not open a network port, and there is no hosted version. See [Security](#security).
 
 ## Use cases
 
@@ -40,18 +36,7 @@ PyP6Xer MCP is workflow-oriented, not just a parser. Unlike basic XER readers, i
 
 ## Connect
 
-### Hosted (no install)
-
-```json
-{
-  "mcpServers": {
-    "pyp6xer": {
-      "type": "http",
-      "url": "https://pyp6xer-mcp.fly.dev/mcp"
-    }
-  }
-}
-```
+Requires [uv](https://docs.astral.sh/uv/). Your MCP client launches the server as a local stdio process.
 
 ### Local (uvx — no clone needed)
 
@@ -61,15 +46,15 @@ PyP6Xer MCP is workflow-oriented, not just a parser. Unlike basic XER readers, i
     "pyp6xer": {
       "type": "stdio",
       "command": "uvx",
-      "args": ["pyp6xer-mcp"]
+      "args": ["--from", "pyp6xer-mcp>=1.3.0", "pyp6xer-mcp"]
     }
   }
 }
 ```
 
-### Local (from source)
+Claude Code: `claude mcp add pyp6xer -- uvx --from "pyp6xer-mcp>=1.3.0" pyp6xer-mcp`
 
-Clone the repo, then point your MCP client at it:
+### Local (from source)
 
 ```bash
 git clone https://github.com/paulieb89/pyp6xer-mcp.git
@@ -83,8 +68,7 @@ uv sync
     "pyp6xer": {
       "type": "stdio",
       "command": "uv",
-      "args": ["run", "server.py"],
-      "cwd": "/path/to/pyp6xer-mcp"
+      "args": ["--directory", "/path/to/pyp6xer-mcp", "run", "pyp6xer-mcp"]
     }
   }
 }
@@ -93,12 +77,27 @@ uv sync
 ## Usage
 
 ```
-1. pyp6xer_load_file       — load a .xer from a local path, URL, or base64
+1. pyp6xer_load_file       — load a .xer from a local path (inside the allowed folders) or base64 content
 2. <analysis tools>        — analyse the loaded schedule
-3. pyp6xer_write_file      — persist any edits back to disk
+3. pyp6xer_write_file      — save edits to a .xer file (inside the allowed folders)
+   pyp6xer_export_xer      — or get the edited file back as base64
 ```
 
 Multiple files can be loaded simultaneously using different `cache_key` values.
+
+### File access and options
+
+By default the server can read and write **only `.xer` files inside your home directory**, and it **does not download from URLs**.
+
+| Option | Environment variable | Effect |
+|---|---|---|
+| `--allow-dir DIR` (repeatable) | `PYP6XER_ALLOWED_DIRS` (separated by `:` on macOS/Linux, `;` on Windows) | Replace the default allowed folder(s) |
+| `--allow-url-fetch` | `PYP6XER_ALLOW_URL_FETCH=1` | Let `pyp6xer_load_file` download `.xer` files from **public HTTPS** URLs (no redirects, no private/internal addresses) |
+| — | `PYP6XER_MAX_FILE_MB` | Maximum file size (default 200 MB) |
+
+Example: `"args": ["--from", "pyp6xer-mcp>=1.3.0", "pyp6xer-mcp", "--allow-dir", "D:/Projects/Schedules"]`
+
+Call `pyp6xer_get_upload_url` from your client to see the active rules.
 
 ## Tools (29)
 
@@ -121,6 +120,12 @@ All tool names are prefixed `pyp6xer_` to avoid conflicts when used alongside ot
 - [fastmcp](https://github.com/jlowin/fastmcp) 3.2.4
 - [xerparser](https://github.com/HassanEmam/PyP6Xer) ≥ 0.13.0
 - [httpx](https://www.python-httpx.org/) ≥ 0.28.0
+
+## Security
+
+- **stdio only.** Since 1.3.0 the server cannot be run over HTTP/SSE. Legacy settings such as `FASTMCP_TRANSPORT=http` or `pyp6xer-mcp streamable-http` make it exit with an error instead of opening a port.
+- **Upgrade from 1.2.1 and earlier.** Versions 0.2.0–0.3.1 and 1.2.0–1.2.1 start an unauthenticated HTTP server on all network interfaces. See [SECURITY.md](SECURITY.md) and the migration notes in [CHANGELOG.md](CHANGELOG.md).
+- Report vulnerabilities privately — see [SECURITY.md](SECURITY.md).
 
 ## Licence
 

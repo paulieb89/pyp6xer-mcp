@@ -1,13 +1,27 @@
 name: Release
 
+# Publishes the package to PyPI when a GitHub Release is published.
+# There is deliberately NO deployment job: pyp6xer-mcp is a local-only (stdio)
+# MCP server and the former hosted service is retired. Do not add one.
+
 on:
   release:
     types: [published]
 
 jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen
+      - run: uv run pytest -q
+
   publish:
     name: Publish to PyPI
     runs-on: ubuntu-latest
+    needs: test
     environment: pypi
     permissions:
       id-token: write
@@ -18,15 +32,3 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           skip_existing: true
-
-  deploy:
-    name: Deploy to Fly
-    runs-on: ubuntu-latest
-    needs: publish
-    steps:
-      - uses: actions/checkout@v4
-      - uses: superfly/flyctl-actions/setup-flyctl@master
-      - run: flyctl deploy --remote-only --ha=false --wait-timeout 300
-        env:
-          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
-

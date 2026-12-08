@@ -5,99 +5,286 @@ PyP6Xer MCP Server
 Wraps the xerparser library to enable LLMs to load, analyse, query, and export
 Oracle Primavera P6 .xer schedule files.
 
-Supports loading from:
-  - Local file path (str)
-  - HTTP/HTTPS URL (downloaded via httpx)
-  - Base64-encoded file content (from file uploads)
+Security model (1.3.0+)
+-----------------------
+* Local-only: the server speaks MCP over **stdio** and never opens a network
+  listener. HTTP/SSE transports are refused, including legacy configuration
+  such as ``FASTMCP_TRANSPORT=http``.
+* Local file access is limited to ``.xer`` files inside allowed directories
+  (default: the user's home directory; override with ``--allow-dir`` or
+  ``PYP6XER_ALLOWED_DIRS``).
+* Loading schedules from URLs is disabled unless explicitly enabled with
+  ``--allow-url-fetch`` / ``PYP6XER_ALLOW_URL_FETCH=1``; even then only public
+  HTTPS hosts are fetched, without redirects.
+
+Schedules can be loaded from:
+  - a local ``.xer`` path inside an allowed directory
+  - base64-encoded file content
+  - an HTTPS URL (only when URL fetching is enabled)
 """
 
 from __future__ import annotations
 
+import argparse
 import base64
+import binascii
 import csv
 import io
+import ipaddress
 import json
 import os
-import time
+import socket
+import sys
+from dataclasses import dataclass, field as dc_field
 from datetime import datetime, timedelta
-from typing import Annotated, Optional
+from pathlib import Path
+from typing import Annotated, Any, Optional
+from urllib.parse import urlsplit
 
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
+import fastmcp
 import httpx
 from fastmcp import Context, FastMCP
 from fastmcp.server.lifespan import lifespan
-from fastmcp.server.middleware import Middleware, MiddlewareContext
-from prometheus_client import CONTENT_TYPE_LATEST, Counter as PromCounter, Histogram, generate_latest
-from starlette.responses import JSONResponse, Response
 from xerparser.src.xer import Xer
 import xerparser.schemas.taskpred as _taskpred
+
+__version__ = "1.3.0"
 
 # xerparser 0.13.9: int_or_zero imported by name in taskpred so must be patched
 # there, not in validators. Handles float strings like "0.8" (fractional lag hrs).
 _taskpred.int_or_zero = lambda v: 0 if v in ("", None) else int(float(v))
 
-# ---------------------------------------------------------------------------
-# Prometheus metrics
-# ---------------------------------------------------------------------------
-
-TRANSPORT = os.getenv("FASTMCP_TRANSPORT", "http")
-REGION = os.getenv("FLY_REGION", "local")
-
-tool_calls_total = PromCounter(
-    "pyp6xer_tool_calls_total",
-    "Count of MCP tool invocations.",
-    labelnames=["tool", "transport", "region", "status"],
-)
-tool_duration_seconds = Histogram(
-    "pyp6xer_tool_duration_seconds",
-    "Tool invocation latency in seconds.",
-    labelnames=["tool", "transport", "region"],
-    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
-)
-
-
-class PrometheusMiddleware(Middleware):
-    """Emit fleet-standard Prometheus metrics on every tool call."""
-
-    async def on_call_tool(self, context: MiddlewareContext, call_next):
-        tool_name = context.message.name
-        t0 = time.perf_counter()
-        try:
-            result = await call_next(context)
-            tool_calls_total.labels(tool_name, TRANSPORT, REGION, "ok").inc()
-            return result
-        except BaseException:
-            tool_calls_total.labels(tool_name, TRANSPORT, REGION, "error").inc()
-            raise
-        finally:
-            tool_duration_seconds.labels(tool_name, TRANSPORT, REGION).observe(
-                time.perf_counter() - t0
-            )
 
 # ---------------------------------------------------------------------------
-# Lifespan – shared in-memory cache for all tool calls
+# Security policy: file access and URL fetching
+# ---------------------------------------------------------------------------
+
+ENV_ALLOWED_DIRS = "PYP6XER_ALLOWED_DIRS"
+ENV_ALLOW_URL_FETCH = "PYP6XER_ALLOW_URL_FETCH"
+ENV_MAX_FILE_MB = "PYP6XER_MAX_FILE_MB"
+
+XER_SUFFIX = ".xer"
+DEFAULT_MAX_FILE_MB = 200
+URL_FETCH_TIMEOUT_S = 60
+
+
+@dataclass
+class AccessPolicy:
+    """Resolved file-access and network policy for this process."""
+
+    allowed_dirs: list[Path] = dc_field(default_factory=list)
+    allow_url_fetch: bool = False
+    max_bytes: int = DEFAULT_MAX_FILE_MB * 1024 * 1024
+
+    @classmethod
+    def from_sources(
+        cls,
+        cli_dirs: list[str] | None = None,
+        cli_allow_url_fetch: bool = False,
+        environ: dict[str, str] | None = None,
+    ) -> "AccessPolicy":
+        env = os.environ if environ is None else environ
+        raw_dirs: list[str] = list(cli_dirs or [])
+        if not raw_dirs and env.get(ENV_ALLOWED_DIRS):
+            raw_dirs = [d for d in env[ENV_ALLOWED_DIRS].split(os.pathsep) if d.strip()]
+        if not raw_dirs:
+            raw_dirs = [str(Path.home())]
+
+        dirs: list[Path] = []
+        for d in raw_dirs:
+            if _is_unc_or_device_path(d):
+                raise ValueError(f"Allowed directory must be a local path, not a network/device path: {d}")
+            p = Path(d).expanduser().resolve()
+            if not p.is_dir():
+                raise ValueError(f"Allowed directory does not exist or is not a directory: {p}")
+            dirs.append(p)
+
+        allow_url = cli_allow_url_fetch or env.get(ENV_ALLOW_URL_FETCH, "").strip().lower() in ("1", "true", "yes", "on")
+
+        max_mb = DEFAULT_MAX_FILE_MB
+        if env.get(ENV_MAX_FILE_MB):
+            max_mb = int(env[ENV_MAX_FILE_MB])
+            if max_mb <= 0:
+                raise ValueError(f"{ENV_MAX_FILE_MB} must be a positive integer")
+        return cls(allowed_dirs=dirs, allow_url_fetch=allow_url, max_bytes=max_mb * 1024 * 1024)
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "allowed_directories": [str(d) for d in self.allowed_dirs],
+            "allowed_file_extension": XER_SUFFIX,
+            "url_fetch_enabled": self.allow_url_fetch,
+            "max_file_mb": self.max_bytes // (1024 * 1024),
+        }
+
+
+def _is_unc_or_device_path(p: str) -> bool:
+    s = p.strip()
+    return s.startswith("\\\\") or s.startswith("//") or s.startswith("\\??\\")
+
+
+# Default policy for imports (tests, other launchers); main() replaces it from CLI/env.
+POLICY: AccessPolicy = AccessPolicy.from_sources(environ={})
+
+
+def _resolve_local_xer(path_str: str, *, for_write: bool) -> Path:
+    """Validate a caller-supplied path against POLICY and return the resolved path.
+
+    Rules: must be a local (non-UNC) path, resolve (following symlinks) to a
+    ``.xer`` file inside an allowed directory. Reads must be existing regular
+    files under the size limit. Writes need an existing parent directory and
+    must not target a directory.
+    """
+    if not path_str or not path_str.strip():
+        raise ValueError("Empty file path.")
+    if _is_unc_or_device_path(path_str):
+        raise PermissionError("Network (UNC) and device paths are not allowed.")
+    if "://" in path_str:
+        raise PermissionError("Only local file paths are accepted here.")
+
+    resolved = Path(path_str).expanduser().resolve()
+    if resolved.suffix.lower() != XER_SUFFIX:
+        raise PermissionError(
+            f"Only {XER_SUFFIX} files can be read or written (got '{resolved.name}')."
+        )
+    if not any(resolved == d or resolved.is_relative_to(d) for d in POLICY.allowed_dirs):
+        raise PermissionError(
+            f"Path is outside the allowed directories {[str(d) for d in POLICY.allowed_dirs]}. "
+            f"Start the server with --allow-dir <DIR> or set {ENV_ALLOWED_DIRS} to permit another folder."
+        )
+
+    if for_write:
+        if resolved.exists() and not resolved.is_file():
+            raise PermissionError(f"Refusing to write: '{resolved}' exists and is not a regular file.")
+        if not resolved.parent.is_dir():
+            raise FileNotFoundError(f"Directory does not exist: {resolved.parent}")
+    else:
+        if not resolved.is_file():
+            raise FileNotFoundError(f"File not found: {resolved}")
+        if resolved.stat().st_size > POLICY.max_bytes:
+            raise ValueError(f"File exceeds the {POLICY.max_bytes // (1024 * 1024)} MB limit.")
+    return resolved
+
+
+def _check_public_host(host: str) -> list[str]:
+    """Resolve host and return its IPs; raise if any address is not public."""
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except socket.gaierror as e:
+        raise ValueError(f"Cannot resolve host '{host}': {e}") from None
+    ips = sorted({info[4][0] for info in infos})
+    if not ips:
+        raise ValueError(f"Cannot resolve host '{host}'.")
+    for ip in ips:
+        addr = ipaddress.ip_address(ip.split("%")[0])
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+        if not addr.is_global or addr.is_multicast:
+            raise PermissionError(f"Refusing to fetch from non-public address {ip} (host '{host}').")
+    return ips
+
+
+def _fetch_xer_url(url: str) -> bytes:
+    """Fetch an XER over HTTPS from a public host (opt-in only).
+
+    - HTTPS only, default port only, no credentials in URL
+    - every resolved address must be public (no loopback/private/link-local)
+    - the connection is pinned to the vetted IP (TLS still verified against
+      the hostname), so DNS rebinding between check and connect is blocked
+    - redirects are not followed; response size is capped
+    """
+    if not POLICY.allow_url_fetch:
+        raise PermissionError(
+            "Loading from URLs is disabled. Download the file and pass its local path, "
+            "send it as file_content (base64), or start the server with --allow-url-fetch "
+            f"(or {ENV_ALLOW_URL_FETCH}=1)."
+        )
+    parts = urlsplit(url)
+    if parts.scheme != "https":
+        raise PermissionError("Only https:// URLs are allowed.")
+    if parts.username or parts.password:
+        raise PermissionError("URLs with embedded credentials are not allowed.")
+    if parts.port not in (None, 443):
+        raise PermissionError("Only the default HTTPS port (443) is allowed.")
+    host = parts.hostname
+    if not host:
+        raise ValueError("URL has no host.")
+
+    ip = _check_public_host(host)[0]
+    ip_literal = f"[{ip}]" if ":" in ip else ip
+    pinned = parts._replace(netloc=ip_literal).geturl()
+
+    chunks: list[bytes] = []
+    total = 0
+    with httpx.Client(timeout=URL_FETCH_TIMEOUT_S, follow_redirects=False, trust_env=False) as client:
+        with client.stream(
+            "GET", pinned, headers={"Host": host}, extensions={"sni_hostname": host}
+        ) as resp:
+            if resp.is_redirect:
+                raise PermissionError("Redirects are not followed; use the final URL.")
+            resp.raise_for_status()
+            for chunk in resp.iter_bytes():
+                total += len(chunk)
+                if total > POLICY.max_bytes:
+                    raise ValueError(f"Download exceeds the {POLICY.max_bytes // (1024 * 1024)} MB limit.")
+                chunks.append(chunk)
+    return b"".join(chunks)
+
+
+# ---------------------------------------------------------------------------
+# Lifespan – in-memory cache for this (single-client, stdio) process
 # ---------------------------------------------------------------------------
 
 @lifespan
 async def xer_lifespan(server):
-    """Initialise an empty XER file cache, shared across all tool calls."""
+    """Initialise an empty XER file cache for this stdio process."""
     cache: dict = {}
     yield {"cache": cache}
 
 
 # ---------------------------------------------------------------------------
-# Server
+# Server (stdio only)
 # ---------------------------------------------------------------------------
 
-mcp = FastMCP(
+class TransportNotAllowed(RuntimeError):
+    """Raised when anything tries to serve this MCP server over a network transport."""
+
+
+_HTTP_REFUSAL = (
+    "pyp6xer-mcp 1.3.0+ is a local-only (stdio) MCP server. HTTP/SSE serving was removed "
+    "for security reasons; see SECURITY.md. Configure your MCP client to launch "
+    "`pyp6xer-mcp` as a stdio command instead."
+)
+
+
+class StdioOnlyFastMCP(FastMCP):
+    """FastMCP server that refuses every network transport (fail closed)."""
+
+    async def run_async(self, transport=None, show_banner=None, **transport_kwargs):  # type: ignore[override]
+        if transport is None:
+            # Same default resolution as FastMCP (FASTMCP_TRANSPORT / settings), then enforce stdio.
+            transport = fastmcp.settings.transport
+        if transport != "stdio":
+            raise TransportNotAllowed(f"{_HTTP_REFUSAL} (requested transport: {transport!r})")
+        return await super().run_async("stdio", show_banner=show_banner, **transport_kwargs)
+
+    async def run_http_async(self, *args, **kwargs):  # type: ignore[override]
+        raise TransportNotAllowed(_HTTP_REFUSAL)
+
+    def http_app(self, *args, **kwargs):  # type: ignore[override]
+        raise TransportNotAllowed(_HTTP_REFUSAL)
+
+
+mcp = StdioOnlyFastMCP(
     "pyp6xer",
-    middleware=[PrometheusMiddleware()],
+    version=__version__,
     instructions=(
         "Analyse Primavera P6 XER schedule files. "
-        "Start by calling pyp6xer_load_file with a local path, HTTP(S) URL, or "
-        "base64-encoded file content. Then use the analysis tools. "
+        "Start by calling pyp6xer_load_file with a local .xer path (inside the allowed "
+        "directories) or base64-encoded file content. Call pyp6xer_get_upload_url to see "
+        "the current file-access rules. Then use the analysis tools. "
         "Multiple files can be loaded simultaneously using different cache_key values."
     ),
     lifespan=xer_lifespan,
@@ -273,28 +460,36 @@ def _serialize_xer(header: str, table_order: list[str], raw_tables: dict) -> str
 
 
 def _load_xer_content(file_path: str | None, file_content: str | None) -> tuple[str, Xer, str]:
-    """Load XER from path/URL/base64. Returns (source_label, Xer)."""
+    """Load XER from a vetted local path, an opt-in HTTPS URL, or base64.
+
+    Returns (source_label, Xer, raw_text). For local files the source label is
+    the resolved absolute path (used as the default write-back target).
+    """
     if file_content:
-        raw_bytes = base64.b64decode(file_content)
+        try:
+            raw_bytes = base64.b64decode(file_content, validate=True)
+        except (ValueError, binascii.Error):
+            raise ValueError("file_content is not valid base64.") from None
+        if len(raw_bytes) > POLICY.max_bytes:
+            raise ValueError(f"file_content exceeds the {POLICY.max_bytes // (1024 * 1024)} MB limit.")
         text = raw_bytes.decode(Xer.CODEC, errors="replace")
-        xer = Xer(text)
-        return "base64_upload", xer, text
+        return "base64_upload", Xer(text), text
 
     if not file_path:
         raise ValueError("Provide either file_path or file_content.")
 
-    if file_path.startswith(("http://", "https://")):
-        response = httpx.get(file_path, timeout=60, follow_redirects=True)
-        response.raise_for_status()
-        text = response.content.decode(Xer.CODEC, errors="replace")
-        xer = Xer(text)
-        return file_path, xer, text
+    if "://" in file_path:
+        raw_bytes = _fetch_xer_url(file_path)
+        text = raw_bytes.decode(Xer.CODEC, errors="replace")
+        return file_path, Xer(text), text
 
-    with open(file_path, "rb") as f:
-        raw_bytes = f.read()
+    resolved = _resolve_local_xer(file_path, for_write=False)
+    with open(resolved, "rb") as f:
+        raw_bytes = f.read(POLICY.max_bytes + 1)
+    if len(raw_bytes) > POLICY.max_bytes:
+        raise ValueError(f"File exceeds the {POLICY.max_bytes // (1024 * 1024)} MB limit.")
     text = raw_bytes.decode(Xer.CODEC, errors="replace")
-    xer = Xer(text)
-    return file_path, xer, text
+    return str(resolved), Xer(text), text
 
 
 # ---------------------------------------------------------------------------
@@ -330,20 +525,21 @@ def pyp6xer_get_activity_schema() -> str:
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def pyp6xer_load_file(
     cache_key: Annotated[str, Field(description="Cache key identifying the loaded XER file (set when calling pyp6xer_load_file)")] = "default",
-    file_path: Annotated[str | None, Field(description="Local file path or HTTP/HTTPS URL to the XER file")] = None,
+    file_path: Annotated[str | None, Field(description="Path to a local .xer file inside the allowed directories (or an https:// URL if URL fetching is enabled)")] = None,
     file_content: Annotated[str | None, Field(description="Base64-encoded XER file bytes (for direct uploads from Claude/ChatGPT)")] = None,
     ctx: Context = None,
 ) -> str:
     """Load a Primavera P6 XER file into the analysis cache.
 
-    Accepts a local file path, an HTTP/HTTPS URL, or a base64-encoded string
-    of the file's binary content. The loaded data is stored under cache_key
-    so multiple schedules can be open simultaneously.
+    Accepts a local .xer path inside the allowed directories or a base64-encoded
+    string of the file's binary content. HTTPS URLs are accepted only when the
+    server was started with URL fetching enabled. The loaded data is stored
+    under cache_key so multiple schedules can be open simultaneously.
 
     Args:
         cache_key: Identifier for this file in the cache (default: "default").
-        file_path: Local path (e.g. "/data/project.xer") or URL
-                   (e.g. "https://example.com/project.xer").
+        file_path: Local path (e.g. "/home/me/project.xer"); call
+                   pyp6xer_get_upload_url to see which folders are allowed.
         file_content: Base64-encoded XER file bytes (for direct uploads).
     """
     source, xer, raw_text = _load_xer_content(file_path, file_content)
@@ -394,19 +590,21 @@ def pyp6xer_clear_cache(
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def pyp6xer_get_upload_url(ctx: Context = None) -> str:
-    """Get instructions for uploading an XER file to this server.
+    """Explain how to get an XER file into this server and the current access rules.
 
-    Since this is a local server, files are loaded directly via
-    pyp6xer_load_file using a local path or URL.
+    This is a local (stdio) server. Files are loaded with pyp6xer_load_file from
+    a local .xer path inside the allowed directories, or as base64 content.
     """
+    options = [
+        "file_path='<absolute path to a .xer file inside an allowed directory>'",
+        "file_content='<base64-encoded .xer bytes>'",
+    ]
+    if POLICY.allow_url_fetch:
+        options.append("file_path='https://<public host>/<file>.xer' (no redirects, public hosts only)")
     return json.dumps({
-        "instructions": (
-            "This is a local MCP server. To load an XER file, use pyp6xer_load_file with: "
-            "(1) file_path='/absolute/path/to/file.xer' for a local file, "
-            "(2) file_path='https://...' for a URL, or "
-            "(3) file_content='<base64_encoded_bytes>' for direct content upload."
-        )
-    })
+        "instructions": "This is a local MCP server. Use pyp6xer_load_file with one of: " + "; ".join(options),
+        "access_policy": POLICY.describe(),
+    }, indent=2)
 
 
 # ---------------------------------------------------------------------------
@@ -1831,36 +2029,40 @@ def pyp6xer_batch_update(
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def pyp6xer_write_file(
-    output_path: Annotated[str | None, Field(description="Local file path to write the XER file to")] = None,
+    output_path: Annotated[str | None, Field(description="Path of the .xer file to write, inside the allowed directories; defaults to the loaded file's own path")] = None,
     cache_key: Annotated[str, Field(description="Cache key identifying the loaded XER file (set when calling pyp6xer_load_file)")] = "default",
     ctx: Context = None,
 ) -> str:
     """Write the current (possibly modified) schedule back to a .xer file.
 
     Serialises the raw table data (including any updates from pyp6xer_update_activity
-    or pyp6xer_batch_update) and writes to the specified path.
+    or pyp6xer_batch_update) and writes it to disk.
 
     Args:
-        output_path: Path where the .xer file should be written. Defaults to the
-                     original source path (overwrites in place). Must be a local
-                     path — URL sources require an explicit output_path.
+        output_path: Where to write. Must end in .xer and lie inside the allowed
+                     directories. Defaults to the original source path (overwrites
+                     in place); schedules loaded from a URL or base64 need an
+                     explicit output_path.
         cache_key:   Cache key of the loaded file.
     """
     entry = _get_cache(ctx, cache_key)
-    resolved_path = output_path or entry["source"]
-    if resolved_path.startswith("http://") or resolved_path.startswith("https://"):
-        raise ValueError(
-            "Cannot write back to a URL source. "
-            "Provide an explicit output_path."
-        )
+    target = output_path
+    if not target:
+        source = entry.get("source", "")
+        if not source or source == "base64_upload" or "://" in source:
+            raise ValueError(
+                "This schedule was not loaded from a local file. Provide an explicit output_path."
+            )
+        target = source
+    resolved = _resolve_local_xer(target, for_write=True)
     content = _serialize_xer(entry["header"], entry["table_order"], entry["raw_tables"])
 
-    with open(resolved_path, "w", encoding=Xer.CODEC, newline="") as f:
+    with open(resolved, "w", encoding=Xer.CODEC, newline="") as f:
         f.write(content)
 
     return json.dumps({
         "status": "written",
-        "output_path": resolved_path,
+        "output_path": str(resolved),
         "cache_key": cache_key,
         "bytes_written": len(content.encode(Xer.CODEC)),
     }, indent=2)
@@ -1904,57 +2106,78 @@ def pyp6xer_export_xer(
 
 
 # ---------------------------------------------------------------------------
-# Health check (required for Fly.io)
+# Entry point (stdio only)
 # ---------------------------------------------------------------------------
 
-@mcp.custom_route("/health", methods=["GET"])
-async def health(request):
-    return JSONResponse({"status": "ok"})
+_LEGACY_TRANSPORT_ENV = "FASTMCP_TRANSPORT"
 
 
-@mcp.custom_route("/metrics", methods=["GET"])
-async def metrics_endpoint(request):
-    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="pyp6xer-mcp",
+        description=(
+            "Local MCP server for Primavera P6 XER schedules. Speaks MCP over stdio only; "
+            "launch it from your MCP client (Claude Desktop, Claude Code, Cursor, VS Code ...)."
+        ),
+    )
+    parser.add_argument(
+        "--allow-dir", action="append", metavar="DIR", dest="allow_dirs",
+        help=f"Directory the server may read/write .xer files in (repeatable). "
+             f"Default: your home directory, or {ENV_ALLOWED_DIRS} (os.pathsep-separated).",
+    )
+    parser.add_argument(
+        "--allow-url-fetch", action="store_true",
+        help=f"Allow pyp6xer_load_file to download .xer files from public HTTPS URLs "
+             f"(off by default; also {ENV_ALLOW_URL_FETCH}=1).",
+    )
+    parser.add_argument("--version", action="version", version=f"pyp6xer-mcp {__version__}")
+    # Legacy/network options: accepted only so we can fail with a clear message.
+    parser.add_argument("--transport", help=argparse.SUPPRESS)
+    parser.add_argument("--host", help=argparse.SUPPRESS)
+    parser.add_argument("--port", help=argparse.SUPPRESS)
+    parser.add_argument("legacy_transport", nargs="?", help=argparse.SUPPRESS)
+    return parser
 
 
-@mcp.custom_route("/.well-known/mcp/server-card.json", methods=["GET"])
-async def smithery_server_card(request):
-    return JSONResponse({"serverInfo": {"name": "pyp6xer-mcp", "version": "1.2.2"}})
+def _legacy_http_request(args: argparse.Namespace, environ: dict[str, str]) -> str | None:
+    """Return a description of any configuration that asks for a network transport."""
+    env_t = environ.get(_LEGACY_TRANSPORT_ENV, "").strip().lower()
+    if env_t and env_t != "stdio":
+        return f"{_LEGACY_TRANSPORT_ENV}={env_t}"
+    if args.transport and args.transport.strip().lower() != "stdio":
+        return f"--transport {args.transport}"
+    if args.host:
+        return f"--host {args.host}"
+    if args.port:
+        return f"--port {args.port}"
+    if args.legacy_transport and args.legacy_transport.strip().lower() != "stdio":
+        return f"positional transport argument '{args.legacy_transport}'"
+    return None
 
 
-@mcp.custom_route("/.well-known/glama.json", methods=["GET"])
-async def glama_claim(request):
-    return JSONResponse({
-        "$schema": "https://glama.ai/mcp/schemas/connector.json",
-        "maintainers": [{"email": "paul@bouch.dev"}],
-    })
+def main(argv: list[str] | None = None) -> None:
+    global POLICY
+    args = _build_arg_parser().parse_args(argv)
 
+    legacy = _legacy_http_request(args, dict(os.environ))
+    if legacy:
+        print(f"pyp6xer-mcp: refusing to start: {legacy} requests a network transport.\n"
+              f"{_HTTP_REFUSAL}", file=sys.stderr)
+        sys.exit(2)
 
-@mcp.custom_route("/smithery", methods=["GET"])
-async def smithery_card(request):
-    return JSONResponse({
-        "qualifiedName": "io.github.paulieb89/pyp6xer-mcp",
-        "displayName": "PyP6Xer MCP",
-        "description": "Analyse Primavera P6 XER schedule files. Load, query, update, and export P6 schedules.",
-        "iconUrl": "https://raw.githubusercontent.com/paulieb89/pyp6xer-mcp/main/icon.png",
-        "license": "MIT",
-        "homepage": "https://github.com/paulieb89/pyp6xer-mcp",
-    })
+    try:
+        POLICY = AccessPolicy.from_sources(args.allow_dirs, args.allow_url_fetch)
+    except ValueError as e:
+        print(f"pyp6xer-mcp: invalid configuration: {e}", file=sys.stderr)
+        sys.exit(2)
 
-
-# ---------------------------------------------------------------------------
-# Entry point
-# Transport is controlled by env vars at deploy time:
-#   FASTMCP_TRANSPORT=http  FASTMCP_HOST=0.0.0.0  FASTMCP_PORT=5000
-# ---------------------------------------------------------------------------
-
-def main() -> None:
-    transport = os.getenv("FASTMCP_TRANSPORT", "stdio")
-    if transport == "stdio":
-        mcp.run(transport="stdio")
-    else:
-        port = int(os.environ.get("PORT", "8080"))
-        mcp.run(transport="streamable-http", host="0.0.0.0", port=port)
+    print(
+        "pyp6xer-mcp " + __version__ + " (stdio) | allowed dirs: "
+        + ", ".join(str(d) for d in POLICY.allowed_dirs)
+        + " | URL fetch: " + ("ON (public HTTPS only)" if POLICY.allow_url_fetch else "off"),
+        file=sys.stderr,
+    )
+    mcp.run(transport="stdio", show_banner=False)
 
 
 if __name__ == "__main__":

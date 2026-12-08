@@ -1,8 +1,9 @@
 {
   "mcpServers": {
     "pyp6xer": {
-      "type": "http",
-      "url": "https://pyp6xer-mcp.fly.dev/mcp"
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "pyp6xer-mcp"]
     }
   }
 }

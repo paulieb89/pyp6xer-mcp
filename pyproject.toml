@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pyp6xer-mcp"
-version = "1.2.2"
-description = "MCP server for analysing, comparing, editing, and exporting Primavera P6 XER schedules"
+version = "1.3.0"
+description = "Local (stdio) MCP server for analysing, comparing, editing, and exporting Primavera P6 XER schedules"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -42,16 +42,16 @@ dependencies = [
     "httpx==0.28.1",
     "mcp==1.27.0",
     "pydantic==2.12.5",
-    "prometheus-client==0.24.1",
     "xerparser==0.13.9",
 ]
 
 [project.urls]
-Homepage = "https://p6.bouch.dev"
+Homepage = "https://github.com/paulieb89/pyp6xer-mcp"
 Repository = "https://github.com/paulieb89/pyp6xer-mcp"
 Documentation = "https://github.com/paulieb89/pyp6xer-mcp#readme"
 Issues = "https://github.com/paulieb89/pyp6xer-mcp/issues"
 PyPI = "https://pypi.org/project/pyp6xer-mcp/"
+Security = "https://github.com/paulieb89/pyp6xer-mcp/security/policy"
 
 [project.scripts]
 pyp6xer-mcp = "server:main"

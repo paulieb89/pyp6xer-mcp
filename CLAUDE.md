@@ -8,41 +8,26 @@ Single `server.py`. Wraps xerparser (PyP6Xer) for loading, analysing, and editin
 GitHub repo: `paulieb89/pyp6xer-mcp` (previously also on GitLab — GitLab is legacy, GitHub is canonical).
 Disk path: `/home/bch/dev/00_RELEASE/p6-mcp-2/`
 
-## Deploy
+## Local only — no hosting
 
-```bash
-fly deploy --ha=false
-```
+pyp6xer-mcp is a **stdio-only** local MCP server (since 1.3.0, security release).
 
-Single instance, lhr region. App name: `pyp6xer-mcp`. Fly.io account: articat1066@gmail.com.
-
-IMPORTANT: `fly.toml` must have `internal_port = 8080` and `PORT = "8080"`. The server reads `PORT`, not `FASTMCP_PORT`.
+- Do **not** add HTTP/SSE transports, `custom_route`s, a Dockerfile, `fly.toml`, or any deploy job. The hosted Fly apps (`pyp6xer-mcp`, `pyp6xer-api`, `p6-analyzer-demo`) are retired and must not be recreated.
+- `StdioOnlyFastMCP` refuses network transports and `main()` fails closed on legacy config (`FASTMCP_TRANSPORT`, `--transport/--host/--port`). Keep `tests/test_security.py` green.
+- File access goes through `_resolve_local_xer()` (`.xer` only, inside `POLICY.allowed_dirs`); URL loading goes through `_fetch_xer_url()` (opt-in, public HTTPS only). Never call `open()` or `httpx` on caller-supplied input directly.
+- Security reports: see `SECURITY.md`. Keep fixes private (GHSA private fork) until release.
 
 ## Version bump
 
-1. Update `version` in `pyproject.toml`
-2. Update version string in the `smithery_server_card` route in `server.py`
-3. Commit, tag `vX.Y.Z`, push + push tags
-4. GitHub Actions publishes to PyPI automatically on tag
-5. `fly deploy --ha=false`
-6. Cut a new Glama release
-
-## Standard routes (must always be present)
-
-- `/.well-known/mcp/server-card.json` — Smithery metadata
-- `/.well-known/glama.json` — Glama maintainer claim
-- `/health` — Fly health check
-
-Verify after deploy:
-```bash
-curl https://pyp6xer-mcp.fly.dev/.well-known/mcp/server-card.json
-curl https://pyp6xer-mcp.fly.dev/.well-known/glama.json
-curl https://pyp6xer-mcp.fly.dev/health
-```
+1. Update `version` in `pyproject.toml` and `__version__` in `server.py`
+2. Update `CHANGELOG.md`
+3. Commit, tag `vX.Y.Z`, push + push tags, then publish a GitHub Release
+4. GitHub Actions runs tests and publishes to PyPI on release
+5. Cut a new Glama release
 
 ## Do not
 
-- Do not use `FASTMCP_PORT` — the server reads `PORT` env var only
-- Do not commit `.xer` sample files — they are gitignored (`samples/`)
+- Do not reintroduce HTTP serving or hosting/deploy automation
+- Do not commit `.xer` sample files — they are gitignored (`samples/`); tests generate synthetic XER via `tests/xer_factory.py`
 - Do not use the GitLab repo — it is legacy
-- Do not commit API keys — no secrets required for this server
+- Do not commit API keys — no secrets are required for this server
